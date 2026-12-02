@@ -23,7 +23,8 @@ interface KnowledgeStoreState {
   ensureLoaded: () => Promise<void>;
   setSearch: (v: string) => void;
   setEditingId: (id: string | null) => void;
-  addManual: (entry: Omit<KnowledgeManualEntry, 'id' | 'typ'>) => Promise<void>;
+  /** Gibt die id des neu angelegten Eintrags zurück — z.B. damit der Connector ihn danach direkt referenzieren kann. */
+  addManual: (entry: Omit<KnowledgeManualEntry, 'id' | 'typ'>) => Promise<string>;
   updateManual: (id: string, patch: Partial<Omit<KnowledgeManualEntry, 'id' | 'typ'>>) => Promise<void>;
   deleteManual: (id: string) => Promise<void>;
   deleteAi: (id: string) => Promise<void>;
@@ -53,11 +54,12 @@ export const useKnowledgeStore = create<KnowledgeStoreState>((set, get) => ({
   setEditingId: (id) => set({ editingId: id }),
 
   addManual: async (entry) => {
-    const kb = get().knowledgeBase;
-    if (!kb) return;
-    const next: KnowledgeBase = { ...kb, manual: [...kb.manual, { ...entry, id: uid(), typ: 'manual' }] };
+    const kb = get().knowledgeBase || { manual: [], ai: [], aiUpdatedAt: null };
+    const created: KnowledgeManualEntry = { ...entry, id: uid(), typ: 'manual' };
+    const next: KnowledgeBase = { ...kb, manual: [...kb.manual, created] };
     set({ knowledgeBase: next });
     await persist(next);
+    return created.id;
   },
 
   updateManual: async (id, patch) => {

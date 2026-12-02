@@ -95,7 +95,7 @@ export interface InboxResultComm {
 }
 
 export interface InboxResult {
-  entityTyp: 'aufgabe' | 'kommunikation' | 'kontakt' | 'notiz' | 'abrechnung';
+  entityTyp: 'aufgabe' | 'kommunikation' | 'kontakt' | 'notiz' | 'abrechnung' | 'wissenseintrag';
   entityId: string;
   /** Leer bei einer Schnellnotiz ohne Projektbezug. */
   projectId: string;

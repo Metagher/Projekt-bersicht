@@ -5,14 +5,15 @@ import {
 } from '../lib/supabase';
 import {
   parseInboxPayload, peekInboxTyp, validateAbrechnung, validateAenderungAbrechnung, validateAenderungAufgabe,
-  validateAenderungBase, validateAenderungKommunikation, validateAenderungKontakt, validateAufgabe,
-  validateKommunikation, validateKontakt, validateNotiz,
+  validateAenderungBase, validateAenderungKommunikation, validateAenderungKontakt, validateAenderungWissenseintrag,
+  validateAufgabe, validateKommunikation, validateKontakt, validateNotiz, validateWissenseintrag,
   type InboxAbrechnungPayload, type InboxAenderungPayload, type InboxAufgabePayload, type InboxKommunikationPayload,
-  type InboxKontaktPayload, type InboxNotizPayload,
+  type InboxKontaktPayload, type InboxNotizPayload, type InboxWissenPayload,
 } from '../lib/inboxFormat';
 import { resolveContacts, resolveProject, resolveRefs, resolveSubprojectName, resolveTaskColor, type ContactMatch } from '../lib/inboxResolve';
 import { useConnectionStore } from './connectionStore';
 import { useDataStore } from './dataStore';
+import { useKnowledgeStore } from './knowledgeStore';
 import { useQuickNoteStore } from './quickNoteStore';
 import { useUiStore } from './uiStore';
 import { useToastStore } from './toastStore';
@@ -127,6 +128,7 @@ async function processItem(item: InboxItem): Promise<void> {
     : payload.typ === 'notiz' ? await processNotiz(payload, projects)
     : payload.typ === 'kontakt' ? await processKontakt(payload, projects)
     : payload.typ === 'abrechnung' ? await processAbrechnung(payload, projects)
+    : payload.typ === 'wissenseintrag' ? await processWissenseintrag(payload)
     : await processAenderung(payload, projects);
 
   if (!result.ok) {
@@ -497,14 +499,41 @@ async function processAbrechnung(payload: InboxAbrechnungPayload, projects: Proj
   };
 }
 
+/** Projektübergreifender "eigener Eintrag" in der Wissensdatenbank (siehe KnowledgeView/
+ * knowledgeStore) — anders als alle anderen Typen hier ohne Projektbezug. */
+async function processWissenseintrag(payload: InboxWissenPayload): Promise<ProcessResult> {
+  const validated = validateWissenseintrag(payload);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const v = validated.value;
+
+  await useKnowledgeStore.getState().ensureLoaded();
+  const entryId = await useKnowledgeStore.getState().addManual({
+    titel: v.titel, kategorie: v.kategorie, inhalt: inboxTextToHtml(v.inhalt), afns: v.afns,
+  });
+
+  return {
+    ok: true,
+    entityTyp: 'wissenseintrag',
+    entityId: entryId,
+    projectId: '',
+    contacts: [],
+    warnings: [],
+    message: `Wissenseintrag „${v.titel}“ angelegt.`,
+    onOpen: () => openWissenseintrag(entryId),
+  };
+}
+
 async function processAenderung(payload: InboxAenderungPayload, projects: Project[]): Promise<ProcessResult> {
   const base = validateAenderungBase(payload);
   if (!base.ok) return { ok: false, error: base.error };
   const { ziel, projekt, id } = base.value;
+  const raw = payload.aenderungen || {};
+
+  if (ziel === 'wissenseintrag') return applyAenderungWissenseintrag(id, raw);
+
   const resolved = resolveProject(projects, projekt);
   if (!resolved.ok) return { ok: false, error: resolved.error };
   const project = resolved.value;
-  const raw = payload.aenderungen || {};
 
   if (ziel === 'aufgabe') return applyAenderungAufgabe(project, id, raw);
   if (ziel === 'kommunikation') return applyAenderungKommunikation(project, id, raw);
@@ -761,6 +790,42 @@ async function applyAenderungAbrechnung(project: Project, id: string, raw: Recor
   };
 }
 
+/** Ändert einen bestehenden "eigenen Eintrag" der Wissensdatenbank — KI-generierte Einträge sind
+ * bewusst ausgeschlossen (sie werden bei jedem "Aus Projekten aktualisieren" komplett ersetzt, siehe
+ * knowledgeStore.refreshFromProjects; eine manuelle Änderung daran wäre beim nächsten Lauf wieder weg). */
+async function applyAenderungWissenseintrag(id: string, raw: Record<string, unknown>): Promise<ProcessResult> {
+  const validated = validateAenderungWissenseintrag(raw);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const fields = validated.value;
+
+  await useKnowledgeStore.getState().ensureLoaded();
+  const kb = useKnowledgeStore.getState().knowledgeBase;
+  const entry = kb?.manual.find((e) => e.id === id);
+  if (!entry) return { ok: false, error: `Eigener Wissenseintrag mit id "${id}" nicht gefunden.` };
+
+  const updated = { ...entry };
+  if (fields.titel !== undefined) updated.titel = fields.titel;
+  if (fields.kategorie !== undefined) updated.kategorie = fields.kategorie;
+  if (fields.inhalt !== undefined) updated.inhalt = inboxTextToHtml(fields.inhalt);
+  if (fields.inhaltAnhaengen !== undefined) updated.inhalt = (updated.inhalt || '') + inboxTextToHtml(fields.inhaltAnhaengen);
+  if (fields.afns !== undefined) updated.afns = fields.afns;
+
+  const { id: _id, typ: _typ, ...patch } = updated;
+  void _id; void _typ;
+  await useKnowledgeStore.getState().updateManual(id, patch);
+
+  return {
+    ok: true,
+    entityTyp: 'wissenseintrag',
+    entityId: id,
+    projectId: '',
+    contacts: [],
+    warnings: [],
+    message: `Wissenseintrag „${updated.titel}“ geändert.`,
+    onOpen: () => openWissenseintrag(id),
+  };
+}
+
 async function applyAenderungKontakt(project: Project, id: string, raw: Record<string, unknown>): Promise<ProcessResult> {
   const validated = validateAenderungKontakt(raw);
   if (!validated.ok) return { ok: false, error: validated.error };
@@ -803,6 +868,11 @@ function openAuswertungInProject(projectId: string) {
   useUiStore.setState({ view: 'project', selectedId: projectId, activeTab: 'auswertung', sidebarOpen: false });
 }
 
+function openWissenseintrag(entryId: string) {
+  useUiStore.setState({ view: 'knowledge' });
+  useKnowledgeStore.getState().setEditingId(entryId);
+}
+
 /** Öffnet den Eintrag, auf den eine verarbeitete Inbox-Zeile verweist — für den "Öffnen"-Button
  * in der Fehler-/Warnungs-Ansicht, wo kein frischer onOpen-Closure mehr vorhanden ist (die Zeile
  * wurde ggf. in einer früheren Session bzw. einem früheren Tab verarbeitet). */
@@ -811,6 +881,7 @@ export function openInboxResult(result: InboxResult): void {
   if (result.entityTyp === 'kommunikation') { openCommInProject(result.projectId, result.entityId); return; }
   if (result.entityTyp === 'kontakt') { openContactInProject(result.projectId); return; }
   if (result.entityTyp === 'abrechnung') { openAuswertungInProject(result.projectId); return; }
+  if (result.entityTyp === 'wissenseintrag') { openWissenseintrag(result.entityId); return; }
   if (result.projectId) {
     useUiStore.setState({ view: 'project', selectedId: result.projectId, activeTab: 'notizen', sidebarOpen: false });
   } else {

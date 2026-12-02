@@ -1,8 +1,8 @@
 import { CHANNELS, TASK_KATEGORIEN, TASK_PRIO } from './constants';
 import type { Kanal, TaskKategorie, TaskPrio, TaskStatus } from '../types/entities';
 
-export type InboxTyp = 'aufgabe' | 'kommunikation' | 'notiz' | 'kontakt' | 'abrechnung' | 'aenderung';
-export type AenderungZiel = 'aufgabe' | 'kommunikation' | 'kontakt' | 'abrechnung';
+export type InboxTyp = 'aufgabe' | 'kommunikation' | 'notiz' | 'kontakt' | 'abrechnung' | 'wissenseintrag' | 'aenderung';
+export type AenderungZiel = 'aufgabe' | 'kommunikation' | 'kontakt' | 'abrechnung' | 'wissenseintrag';
 
 export interface InboxAufgabePayload {
   typ: 'aufgabe';
@@ -99,10 +99,21 @@ export interface InboxAbrechnungPayload {
   modul?: string;
 }
 
+/** Projektübergreifender Eintrag in der Wissensdatenbank ("eigener Eintrag", siehe KnowledgeView) —
+ * bewusst ohne Projektbezug, anders als alle anderen Typen hier. */
+export interface InboxWissenPayload {
+  typ: 'wissenseintrag';
+  titel: string;
+  kategorie?: string;
+  inhalt: string;
+  afns?: string[];
+}
+
 export interface InboxAenderungPayload {
   typ: 'aenderung';
   ziel: string;
-  projekt: string;
+  /** Bei ziel "wissenseintrag" nicht nötig (projektübergreifend), sonst Pflicht. */
+  projekt?: string;
   id: string;
   aenderungen?: Record<string, unknown>;
 }
@@ -113,10 +124,11 @@ export type InboxPayload =
   | InboxNotizPayload
   | InboxKontaktPayload
   | InboxAbrechnungPayload
+  | InboxWissenPayload
   | InboxAenderungPayload;
 
 const TASK_STATUS_VALUES: TaskStatus[] = ['offen', 'in Arbeit', 'wartet', 'erledigt'];
-const AENDERUNG_ZIELE: AenderungZiel[] = ['aufgabe', 'kommunikation', 'kontakt', 'abrechnung'];
+const AENDERUNG_ZIELE: AenderungZiel[] = ['aufgabe', 'kommunikation', 'kontakt', 'abrechnung', 'wissenseintrag'];
 
 /**
  * Liest den rohen content-Text einer Posteingang-Zeile als strukturiertes JSON mit erkanntem
@@ -132,7 +144,7 @@ export function parseInboxPayload(content: string): InboxPayload | null {
   }
   if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
   const typ = (json as Record<string, unknown>).typ;
-  if (typ !== 'aufgabe' && typ !== 'kommunikation' && typ !== 'notiz' && typ !== 'kontakt' && typ !== 'abrechnung' && typ !== 'aenderung') return null;
+  if (typ !== 'aufgabe' && typ !== 'kommunikation' && typ !== 'notiz' && typ !== 'kontakt' && typ !== 'abrechnung' && typ !== 'wissenseintrag' && typ !== 'aenderung') return null;
   return json as InboxPayload;
 }
 
@@ -369,8 +381,31 @@ export function validateAbrechnung(payload: InboxAbrechnungPayload): ValidationR
   };
 }
 
+export interface ValidatedWissenseintrag {
+  titel: string;
+  kategorie: string;
+  inhalt: string;
+  afns: string[];
+}
+
+export function validateWissenseintrag(payload: InboxWissenPayload): ValidationResult<ValidatedWissenseintrag> {
+  if (!isNonEmptyString(payload.titel)) return { ok: false, error: 'Pflichtfeld "titel" fehlt.' };
+  if (!isNonEmptyString(payload.inhalt)) return { ok: false, error: 'Pflichtfeld "inhalt" fehlt.' };
+  if (payload.afns !== undefined && !isStringArray(payload.afns)) return { ok: false, error: '"afns" muss eine Liste von Texten sein.' };
+  return {
+    ok: true,
+    value: {
+      titel: payload.titel.trim(),
+      kategorie: payload.kategorie?.trim() || 'Allgemein',
+      inhalt: payload.inhalt,
+      afns: payload.afns || [],
+    },
+  };
+}
+
 export interface ValidatedAenderungBase {
   ziel: AenderungZiel;
+  /** Leer bei ziel "wissenseintrag" (projektübergreifend), sonst immer gesetzt. */
   projekt: string;
   id: string;
 }
@@ -379,12 +414,12 @@ export function validateAenderungBase(payload: InboxAenderungPayload): Validatio
   const ziel = validateEnum(payload.ziel, AENDERUNG_ZIELE, 'ziel');
   if (!ziel.ok) return ziel;
   if (!ziel.value) return { ok: false, error: 'Pflichtfeld "ziel" fehlt.' };
-  if (!isNonEmptyString(payload.projekt)) return { ok: false, error: 'Pflichtfeld "projekt" fehlt.' };
+  if (ziel.value !== 'wissenseintrag' && !isNonEmptyString(payload.projekt)) return { ok: false, error: 'Pflichtfeld "projekt" fehlt.' };
   if (!isNonEmptyString(payload.id)) return { ok: false, error: 'Pflichtfeld "id" fehlt.' };
   if (!payload.aenderungen || typeof payload.aenderungen !== 'object' || Array.isArray(payload.aenderungen)) {
     return { ok: false, error: 'Pflichtfeld "aenderungen" fehlt oder ist kein Objekt.' };
   }
-  return { ok: true, value: { ziel: ziel.value, projekt: payload.projekt.trim(), id: payload.id.trim() } };
+  return { ok: true, value: { ziel: ziel.value, projekt: payload.projekt?.trim() || '', id: payload.id.trim() } };
 }
 
 /** Nur die im Objekt tatsächlich vorhandenen Felder werden validiert und übernommen — alles
@@ -603,6 +638,41 @@ export function validateAenderungAbrechnung(raw: Record<string, unknown>): Valid
   if ('kommunikation' in raw) {
     if (typeof raw.kommunikation !== 'string') return { ok: false, error: '"kommunikation" muss ein Text sein.' };
     out.kommunikation = raw.kommunikation;
+  }
+  return { ok: true, value: out };
+}
+
+export interface AenderungWissenseintragFields {
+  titel?: string;
+  kategorie?: string;
+  inhalt?: string;
+  /** Hängt HTML an den bestehenden Inhalt an, statt ihn zu ersetzen — kombinierbar mit "inhalt"
+   * im selben Aufruf (analog inhaltAnhaengen bei Kommunikation). */
+  inhaltAnhaengen?: string;
+  afns?: string[];
+}
+
+export function validateAenderungWissenseintrag(raw: Record<string, unknown>): ValidationResult<AenderungWissenseintragFields> {
+  const out: AenderungWissenseintragFields = {};
+  if ('titel' in raw) {
+    if (!isNonEmptyString(raw.titel)) return { ok: false, error: '"titel" darf nicht leer sein.' };
+    out.titel = raw.titel.trim();
+  }
+  if ('kategorie' in raw) {
+    if (typeof raw.kategorie !== 'string') return { ok: false, error: '"kategorie" muss ein Text sein.' };
+    out.kategorie = raw.kategorie;
+  }
+  if ('inhalt' in raw) {
+    if (typeof raw.inhalt !== 'string') return { ok: false, error: '"inhalt" muss ein Text sein.' };
+    out.inhalt = raw.inhalt;
+  }
+  if ('inhaltAnhaengen' in raw) {
+    if (typeof raw.inhaltAnhaengen !== 'string') return { ok: false, error: '"inhaltAnhaengen" muss ein Text sein.' };
+    out.inhaltAnhaengen = raw.inhaltAnhaengen;
+  }
+  if ('afns' in raw) {
+    if (!isStringArray(raw.afns)) return { ok: false, error: '"afns" muss eine Liste von Texten sein.' };
+    out.afns = raw.afns;
   }
   return { ok: true, value: out };
 }
